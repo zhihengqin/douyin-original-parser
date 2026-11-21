@@ -963,11 +963,7 @@ class OriginalParser:
         if data.get("video_id") != video_id:
             raise ParseError("identity_mismatch", "原画接口返回了另一个视频")
         rows = data.get("video_list")
-        if rows is None:
-            rows = []
-        elif isinstance(rows, dict):
-            rows = list(rows.values())
-        elif not isinstance(rows, list):
+        if rows is not None and not isinstance(rows, (dict, list)):
             raise ParseError("source_unavailable", "原画接口返回的视频档位列表格式异常")
         rows = self._video_rows(data)
         if not rows:
@@ -975,7 +971,7 @@ class OriginalParser:
         candidates = []
         source_count = 0
         # 只汇总固定原因与数量，不把上游地址、密钥或任意响应文本放入错误消息。
-        rejected = {"档位标识异常": 0, "视频元数据异常": 0,
+        rejected = {"视频元数据异常": 0,
                     "非 MP4 格式": 0, "带媒体加密标记": 0, "缺少播放地址": 0,
                     "地址解码失败": 0, "地址校验未通过": 0}
         for row in rows:
@@ -983,9 +979,6 @@ class OriginalParser:
             if quality not in ("original", "source"):
                 continue
             source_count += 1
-            if not re.fullmatch(r"[a-z0-9_-]{1,32}", quality):
-                rejected["档位标识异常"] += 1
-                continue
             if row.get("vtype") != "mp4":
                 rejected["非 MP4 格式"] += 1
                 continue

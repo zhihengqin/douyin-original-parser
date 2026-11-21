@@ -1,6 +1,6 @@
-# 本文件原样收录自 johnserf-seed/f2 的 utils/abogus.py（Apache License 2.0），
-# 经由 jiji262/douyin-downloader 的 utils/abogus.py 传入，未改动算法本体。
-# 用途：给 www.douyin.com/aweme/v1/play/ 的默认档探测请求生成 a_bogus 签名。
+# 本文件算法来自 johnserf-seed/f2 的 utils/abogus.py（Apache License 2.0），
+# 经由 jiji262/douyin-downloader 的 utils/abogus.py 传入；移除独立演示，保留算法与原作者署名。
+# 用途：为 www.douyin.com/aweme/v1/play/ 的官方分发请求生成 a_bogus 签名。
 # 唯一外部依赖是 gmssl（SM3）。
 
 #!/usr/bin/env python
@@ -830,39 +830,3 @@ class ABogus:
         abogus = self.crypto_utility.abogus_encode(abogus_bytes_str, 0)
         params = "%s&a_bogus=%s" % (params, abogus)
         return (params, abogus, self.user_agent, body)
-
-
-if __name__ == "__main__":
-    # 24/06/16 晚点开源自定义ua
-    # 24/07/08 支持自定义ua和浏览器指纹
-    # 24/11/15 完成1.0.1.19版本abogus算法，择日开源
-    # 25/03/05 修复POST请求参数加密错误，修补环境
-
-    user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
-    chrome_fp = BrowserFingerprintGenerator.generate_fingerprint("Edge")
-    abogus = ABogus(user_agent=user_agent, fp=chrome_fp)
-
-    # GET
-    url = "https://www.douyin.com/aweme/v1/web/aweme/detail/?"
-    params = "device_platform=webapp&aid=6383&channel=channel_pc_web&sec_user_id=MS4wLjABAAAArDVBosPJF3eIWVEFp0szuJ-e1V_-rK0ieJeWwpE77E8&max_cursor=0&locate_query=false&show_live_replay_strategy=1&need_time_list=1&time_list_query=0&whale_cut_token=&cut_version=1&count=18&publish_video_strategy_type=2&from_user_page=1&update_version_code=170400&pc_client_type=1&pc_libra_divert=Windows&support_h265=1&support_dash=0&version_code=290100&version_name=29.1.0&cookie_enabled=true&screen_width=1920&screen_height=1080&browser_language=zh-CN&browser_platform=Win32&browser_name=Edge&browser_version=131.0.0.0&browser_online=true&engine_name=Blink&engine_version=131.0.0.0&os_name=Windows&os_version=10&cpu_core_num=12&device_memory=8&platform=PC&downlink=10&effective_type=4g&round_trip_time=50"
-    body = ""
-    print(url + abogus.generate_abogus(params=params, body=body)[0])
-
-    # POST
-    url = "https://www.douyin.com/aweme/v2/web/aweme/stats/?"
-    params = "device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&pc_libra_divert=Windows&update_version_code=170400&support_h265=1&support_dash=0&version_code=170400&version_name=17.4.0&cookie_enabled=true&screen_width=1920&screen_height=1080&browser_language=zh-CN&browser_platform=Win32&browser_name=Edge&browser_version=131.0.0.0&browser_online=true&engine_name=Blink&engine_version=131.0.0.0&os_name=Windows&os_version=10&cpu_core_num=12&device_memory=8&platform=PC&downlink=10&effective_type=4g&round_trip_time=50"
-    body = "aweme_type=0&item_id=7467485482314763572&play_delta=1&source=0"
-    print(url + abogus.generate_abogus(params=params, body=body)[0])
-
-    # # 测试生成100个abogus参数 和 100个指纹所需时间
-    # start = time.time()
-    # for _ in range(100):
-    #     abogus.generate_abogus(params=params, body=body)
-    # end = time.time()
-    # print("生成100个abogus参数和指纹所需时间:", end - start)  # 生成100个abogus参数和指纹所需时间: 2.203000783920288
-
-    # start = time.time()
-    # for _ in range(100):
-    #     BrowserFingerprintGenerator.generate_fingerprint("Chrome")
-    # end = time.time()
-    # print("生成100个指纹所需时间:", end - start)  # 生成100个指纹所需时间: 0.00400090217590332

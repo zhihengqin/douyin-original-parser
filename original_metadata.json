@@ -2,6 +2,20 @@
   "version": 1,
   "records": [
     {
+      "aweme_id": "7685315089813097764",
+      "video_id": "v0300fg10000dajrfnvog65uu5ik9be0",
+      "file_id": "v0300fg10000dajrfnvog65uu5ik9be0",
+      "file_hash": "2ee9e20cee1bd758289b4e19f99e8573",
+      "size": 1594487626,
+      "width": 2560,
+      "height": 1440,
+      "duration_seconds": 731.776,
+      "bit_rate": 17431428,
+      "codec": "hevc",
+      "fps": 30,
+      "verified_by": "official_fplay_and_mp4_probe"
+    },
+    {
       "aweme_id": "7698054262056552561",
       "video_id": "v2700fgi0000dbafjefog65itefi9evg",
       "file_id": "v2700fgi0000dbafjefog65itefi9evg",

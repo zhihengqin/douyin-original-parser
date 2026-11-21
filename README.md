@@ -73,4 +73,16 @@ HTTP 成功时 `data.url` 是已校验的单文件原画临时地址；失败时
 
 - 服务器安装、升级与 systemd：[Linux 部署](deploy/README.md)；排队、缓存与失败冷却：[请求保护](deploy/REQUEST_PROTECTION.md)。
 - 开发检查：`python -m original_parser.check_runtime` 检查依赖；`python -m unittest discover -s tests` 运行测试。
-- 更多选项：`python run.py --help`；历史验证和调查材料见 [文档索引](docs/README.md)，辅助脚本见 [工具说明](tools/README.md)。
+- 更多选项：`python run.py --help`；历史验证和调查材料见 [文档索引](docs/README.md)。
+
+## 项目结构
+
+| 位置 | 用途 |
+| --- | --- |
+| `run.py` / `parse_links.py` | 命令行、HTTP 服务和批量解析入口。 |
+| `original_parser/` | 解析、访客初始化、签名、媒体校验、下载和服务保护。 |
+| `deploy/` / `package.py` | Linux 安装、升级配置与源码打包。 |
+| `tests/` | 离线回归测试及必要的测试数据。 |
+| `docs/` | 文档索引及对话记录；已清理的历史材料可从 Git 历史查看。 |
+
+生成部署包运行 `python package.py --output-dir output/release`。打包使用文件白名单，不包含测试、研究工具或历史调查材料。
