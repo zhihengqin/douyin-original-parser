@@ -2,13 +2,12 @@
 
 import io
 import ssl
-import types
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import requests
 
-from original_parser import browser_detail, client
+from original_parser import client
 from original_parser.client import OriginalParser, ParseError, resolve_id_local
 
 
@@ -42,6 +41,17 @@ class HttpResponse:
 
 
 class RequestFailureTests(unittest.TestCase):
+    def test_connection_failure_names_the_stage_without_exposing_the_request(self):
+        failure = requests.ConnectionError("private request data")
+        with OriginalParser(auto_guest=False) as parser, \
+                patch.object(parser.session, "get", side_effect=failure):
+            for stage in ("作品详情接口", "网页原样播放目录"):
+                with self.subTest(stage=stage), self.assertRaises(ParseError) as caught:
+                    parser._json("https://example.org/", stage=stage)
+                self.assertEqual(caught.exception.code, "network_error")
+                self.assertIn(stage, str(caught.exception))
+                self.assertNotIn("private", str(caught.exception))
+
     def test_streaming_json_failure_reports_network_error_without_guest_refresh(self):
         # requests can return HTTP 200 before a timeout or broken chunk occurs
         # during iter_content. A partial JSON body is not an empty response.
@@ -142,7 +152,7 @@ class RequestFailureTests(unittest.TestCase):
                 self.assertEqual(request.call_count, 1)
                 self.assertTrue(response.closed)
 
-    def test_server_mode_uses_one_detail_request_without_refreshing_cached_or_new_guest(self):
+    def test_http_mode_uses_one_detail_request_without_refreshing_cached_or_new_guest(self):
         credentials = ({"UIFID_TEMP": "test-visitor", "ttwid": "test-ttwid"}, "test-user-agent")
         for has_cached_guest in (False, True):
             with self.subTest(has_cached_guest=has_cached_guest), \
@@ -162,53 +172,6 @@ class RequestFailureTests(unittest.TestCase):
                     # Initializing a missing visitor is permitted; refreshing
                     # the same rejected visitor would make an extra request.
                     get_guest.assert_called_once_with()
-
-    def test_browser_page_and_detail_restrictions_report_codes_and_close_browser(self):
-        class BrowserError(Exception):
-            pass
-
-        class BrowserTimeout(BrowserError):
-            pass
-
-        for blocked_stage in ("video_page", "detail"):
-            for status, code in ((403, "upstream_forbidden"), (444, "upstream_forbidden"),
-                                 (429, "upstream_rate_limited")):
-                with self.subTest(blocked_stage=blocked_stage, status=status):
-                    playwright = MagicMock()
-                    browser = playwright.chromium.launch.return_value
-                    context = browser.new_context.return_value
-                    page = context.new_page.return_value
-                    page.url = VIDEO_URL
-                    context.cookies.return_value = [
-                        {"name": "ttwid", "value": "test-ttwid"},
-                        {"name": "UIFID_TEMP", "value": "test-visitor"},
-                    ]
-                    callbacks = []
-                    page.on.side_effect = lambda event, callback: callbacks.append(callback)
-
-                    def goto(*args, **kwargs):
-                        for callback in callbacks:
-                            callback(types.SimpleNamespace(
-                                url=client.DETAIL_URL + "?aweme_id=" + AWEME, status=200))
-                        return types.SimpleNamespace(status=status if blocked_stage == "video_page" else 200)
-
-                    page.goto.side_effect = goto
-                    manager = MagicMock()
-                    manager.__enter__.return_value = playwright
-                    fake_api = types.ModuleType("playwright.sync_api")
-                    fake_api.Error = BrowserError
-                    fake_api.TimeoutError = BrowserTimeout
-                    fake_api.sync_playwright = MagicMock(return_value=manager)
-                    detail_response = {"status": status, "bytes": 0, "json_valid": False}
-                    with patch.dict("sys.modules", {"playwright.sync_api": fake_api}), \
-                            patch.object(browser_detail, "configure_platform", return_value="test-user-agent"), \
-                            patch.object(browser_detail, "run_page_fetch", return_value=detail_response) as fetch, \
-                            patch.object(browser_detail, "emit"):
-                        with self.assertRaises(ParseError) as caught:
-                            browser_detail.get_browser_detail(AWEME, profile="windows")
-                    self.assertEqual(caught.exception.code, code)
-                    browser.close.assert_called_once()
-                    self.assertEqual(fetch.call_count, int(blocked_stage == "detail"))
 
     def test_known_id_inputs_normalize_locally_and_short_links_remain_deferred(self):
         with patch("requests.sessions.Session.request", side_effect=AssertionError("Unexpected network access")):

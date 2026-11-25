@@ -33,16 +33,16 @@ class BatchCLITests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.output = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "output"
         stack.enter_context(patch.multiple(parse_links, OUTPUT_DIR=self.output, DOWNLOAD=False,
-                                           COOKIE_FILE=None, ALLOW_EXTERNAL=None))
+                                           COOKIE_FILE=None))
         self.stdout = stack.enter_context(redirect_stdout(io.StringIO()))
         self.stderr = stack.enter_context(redirect_stderr(io.StringIO()))
         self.factory = stack.enter_context(patch.object(parse_links, "OriginalParser"))
         self.parser = self.factory.return_value.__enter__.return_value
 
     def test_verified_identity_returns_only_a_url_without_creating_output_dir(self):
-        self.parser.parse.return_value = original_result("official_play_hash")
-        self.assertEqual(parse_links.main(["--allow-external", LINK]), 0)
-        self.assertIs(self.factory.call_args.kwargs["allow_external_asset_recovery"], True)
+        self.parser.parse.return_value = original_result("official_quality")
+        self.assertEqual(parse_links.main([LINK]), 0)
+        self.assertTrue(self.factory.call_args.kwargs["auto_guest"])
         self.assertEqual(self.stdout.getvalue().splitlines(), [MEDIA_URL])
         self.assertEqual(self.stderr.getvalue(), "")
         self.assertFalse(self.output.exists())
@@ -103,33 +103,12 @@ class SingleOriginalCLITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(cli, "OriginalParser") as factory, \
                 redirect_stdout(io.StringIO()) as output, \
                 redirect_stderr(io.StringIO()):
-            factory.return_value.__enter__.return_value.parse.return_value = original_result("official_play_hash")
+            factory.return_value.__enter__.return_value.parse.return_value = original_result("official_quality")
             target = Path(folder) / "result.json"
             self.assertEqual(cli.main([LINK, "--json", str(target)]), 0)
             self.assertEqual(output.getvalue().splitlines(), [MEDIA_URL])
             self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["data"]["source_evidence"],
-                             "official_play_hash")
-
-    def test_reference_mismatch_does_not_print_a_success_path(self):
-        result = original_result()
-        with tempfile.TemporaryDirectory() as folder, patch.object(cli, "OriginalParser") as factory, \
-                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
-            parser = factory.return_value.__enter__.return_value
-            parser.parse.return_value = result
-            path = Path(folder) / "video.mp4"
-
-            def download(ret, dest, *, reference):
-                ret["data"]["reference_match"] = False
-                record = {"path": str(dest), "sha256": "a" * 64, "reference_match": False}
-                ret["data"]["download"] = record
-                return record
-
-            parser.download.side_effect = download
-            report_path = path.with_suffix(".json")
-            self.assertEqual(cli.main([LINK, "--download", str(path), "--reference", str(path.with_suffix(".ref")),
-                                       "--json", str(report_path)]), 3)
-            self.assertEqual(output.getvalue(), "")
-            self.assertFalse(report_path.exists())
+                             "official_quality")
 
     def test_removed_switches_cannot_skip_single_file_checks(self):
         for flag in ("--no-probe", "--allow-source-candidate"):

@@ -1,4 +1,5 @@
 """Regressions for issued inline models and continued official-source discovery."""
+import base64
 import io
 import json
 import unittest
@@ -55,13 +56,52 @@ class RangeResponse:
 
 
 class SourcePipelineTests(unittest.TestCase):
+    def test_internal_fid_enumeration_requires_issued_hex_fid_list(self):
+        work = detail()
+        model = json.loads(work["video"]["video_model"])
+        issued = model["fallback_api"]["fallback_api"]
+        with OriginalParser(auto_guest=False) as parser:
+            self.assertEqual(parser._internal_fid_catalog_urls(model), [])
+            model["fallback_api"]["fallback_api"] = issued + "&force_fids=old"
+            self.assertEqual(parser._internal_fid_catalog_urls(model), [])
+            fids = "84e0;cb35;5e63;b178;ac3c;b022;59c5;911b"
+            model["fallback_api"]["fallback_api"] = issued + "&force_fids=" + base64.b64encode(fids.encode()).decode()
+            urls = parser._internal_fid_catalog_urls(model)
+        self.assertEqual(len(urls), 32)
+        first = parse_qs(urlsplit(urls[0]).query, keep_blank_values=True)
+        decoded = base64.b64decode(first["force_fids"][0]).decode("ascii").split(";")
+        self.assertEqual((decoded[0], decoded[-1], len(decoded)), ("0000", "07ff", 2048))
+        self.assertEqual(first["aid"], ["392139"])
+        self.assertTrue(first["_rticket"][0].isdigit())
+        self.assertTrue(first["ts"][0].isdigit())
+        self.assertNotEqual(first["_rticket"][0], parse_qs(urlsplit(urls[1]).query)["_rticket"][0])
+
+    def test_internal_fid_enumeration_finds_unlisted_original(self):
+        work = detail()
+        model = json.loads(work["video"]["video_model"])
+        issued = model["fallback_api"]["fallback_api"]
+        fids = "84e0;cb35;5e63;b178;ac3c;b022;59c5;911b"
+        model["fallback_api"]["fallback_api"] = issued + "&force_fids=" + base64.b64encode(fids.encode()).decode()
+        work["video"]["video_model"] = json.dumps(model)
+        ordinary = payload([source_row(quality="normal")])
+        original = payload([source_row("original.mp4")])
+        enum_urls = [issued + "&force_fids=chunk0", issued + "&force_fids=chunk1",
+                     issued + "&force_fids=chunk2"]
+        with OriginalParser(auto_guest=False) as parser, \
+                patch.object(parser, "_internal_fid_catalog_urls", return_value=enum_urls), \
+                patch.object(parser, "_json", side_effect=[ordinary, ordinary, ordinary, ordinary, original]) as request:
+            _, candidates = parser.source_streams(work)
+        self.assertEqual(candidates[0]["official_quality"], "original")
+        self.assertEqual(candidates[0]["url"], CDN + "original.mp4")
+        self.assertEqual(request.call_count, 5)
+        self.assertEqual(request.call_args.args[0], enum_urls[-1])
+
     def test_downloadable_work_without_declared_original_returns_no_default(self):
         work = detail()
         work["video_control"] = {"allow_download": True}
         normal = payload([source_row(quality="normal")])
         with OriginalParser(auto_guest=False) as parser, \
                 patch.object(parser, "_json", return_value=normal), \
-                patch.object(parser, "_catalog_original_candidate", return_value=None), \
                 patch.object(parser, "_get") as get:
             with self.assertRaises(ParseError) as caught:
                 parser.source_streams(work)
@@ -78,9 +118,8 @@ class SourcePipelineTests(unittest.TestCase):
         with OriginalParser(auto_guest=False) as parser, \
                 patch.object(parser, "detail", return_value=work), \
                 patch.object(parser, "_json", side_effect=[ordinary, ordinary, payload([source_row()])]) as req, \
-                patch.object(parser, "_catalog_original_candidate", return_value=None), \
                 patch.object(parser, "probe", return_value={"ok": True, "duration_seconds": 2, "has_audio": True, "has_video": True}) as probe, \
-                patch("original_parser.client._remember_original_record"):
+                patch.object(parser, "_get", side_effect=AssertionError("unexpected media request")):
             result = parser.parse(WORK)["data"]
             self.assertEqual(req.call_args.args[0], url)
             self.assertEqual(result["official_quality"], "original")
@@ -120,26 +159,21 @@ class SourcePipelineTests(unittest.TestCase):
         work = detail()
         work["video"].update(bit_rate=[{"play_addr": {"url_list": [CDN + "video.mp4"]}}],
                              bit_rate_audio=[{"play_addr": {"url_list": [CDN + "audio.mp4"]}}])
-        with patch.dict("os.environ", {"DOUYIN_ALLOW_SOURCE_CANDIDATE": "1"}), \
-                OriginalParser(auto_guest=False) as parser, \
+        with OriginalParser(auto_guest=False) as parser, \
                 patch.object(parser, "detail", return_value=work), \
                 patch.object(parser, "_json", return_value=normal), \
-                patch.object(parser, "_catalog_original_candidate", return_value=None), \
-                patch.object(parser, "_get") as get, \
-                patch("original_parser.client._remember_original_record") as remember:
+                patch.object(parser, "_get") as get:
             with self.assertRaises(ParseError) as caught:
                 parser.parse(WORK)
         self.assertEqual(caught.exception.code, "source_unavailable")
         get.assert_not_called()
-        remember.assert_not_called()
 
     def test_issued_catalog_for_other_video_is_rejected(self):
         ordinary = payload([source_row(quality="normal")])
         wrong = payload([source_row()])
         wrong["video_info"]["data"]["video_id"] = "another-video"
         with OriginalParser(auto_guest=False) as parser, \
-                patch.object(parser, "_json", side_effect=[ordinary, ordinary, wrong]), \
-                patch.object(parser, "_catalog_original_candidate", return_value=None):
+                patch.object(parser, "_json", side_effect=[ordinary, ordinary, wrong]):
             with self.assertRaises(ParseError) as error:
                 parser.source_streams(detail())
             self.assertEqual(error.exception.code, "identity_mismatch")
@@ -183,7 +217,6 @@ class SourcePipelineTests(unittest.TestCase):
         del work["video"]["video_model"]
         with OriginalParser(auto_guest=False) as parser, \
                 patch.object(parser, "_json") as request, \
-                patch.object(parser, "_catalog_original_candidate", return_value=None), \
                 patch.object(parser, "_get") as get:
             with self.assertRaises(ParseError) as caught:
                 parser.source_streams(work)
@@ -198,8 +231,7 @@ class SourcePipelineTests(unittest.TestCase):
                 patch.object(parser, "detail", return_value=detail([source_row("inline-expired.mp4")])), \
                 patch.object(parser, "_json", side_effect=responses) as request, \
                 patch.object(parser, "probe", side_effect=[ParseError("probe_failed", "expired inline"),
-                    ParseError("probe_failed", "expired fplay"), media]) as probe, \
-                patch("original_parser.client._remember_original_record"):
+                    ParseError("probe_failed", "expired fplay"), media]) as probe:
             result = parser.parse(WORK)
         self.assertEqual(result["data"]["url"], CDN + "valid.mp4")
         self.assertEqual(len(result["data"]["video_list"]), 1)
@@ -212,8 +244,7 @@ class SourcePipelineTests(unittest.TestCase):
         with OriginalParser(auto_guest=False) as parser, \
                 patch.object(parser, "detail", return_value=detail([source_row()])), \
                 patch.object(parser, "_json", side_effect=[response, payload([source_row("fresh.mp4")])]), \
-                patch.object(parser, "probe", side_effect=[ParseError("probe_failed", "expired"), media]) as probe, \
-                patch("original_parser.client._remember_original_record"):
+                patch.object(parser, "probe", side_effect=[ParseError("probe_failed", "expired"), media]) as probe:
             result = parser.parse(WORK)
         self.assertEqual(result["data"]["url"], CDN + "fresh.mp4")
         self.assertEqual(probe.call_count, 2)
@@ -225,9 +256,7 @@ class SourcePipelineTests(unittest.TestCase):
                 patch.object(parser, "detail", return_value=detail([row])), \
                 patch.object(parser, "_json", return_value=payload([row])), \
                 patch.object(parser, "probe", side_effect=[ParseError("probe_failed", "expired"), media]), \
-                patch.object(parser, "_dispatch_official_original", return_value=CDN + "renewed.mp4") as dispatch, \
-                patch.object(parser, "_catalog_original_candidate", side_effect=AssertionError("catalog used")), \
-                patch("original_parser.client._remember_original_record"):
+                patch.object(parser, "_dispatch_official_original", return_value=CDN + "renewed.mp4") as dispatch:
             result = parser.parse(WORK)
         self.assertEqual(result["data"]["url"], CDN + "renewed.mp4")
         self.assertEqual(result["data"]["source_evidence"], "official_quality")
@@ -245,9 +274,7 @@ class SourcePipelineTests(unittest.TestCase):
                             patch.object(parser, "detail", return_value=detail(inline)), \
                             patch.object(parser, "_json", return_value=payload(fallback)), \
                             patch.object(parser, "probe", return_value={"ok": True, "duration_seconds": 2, "has_audio": True, "has_video": True}) as probe, \
-                            patch.object(parser, "_dispatch_official_original", return_value=CDN + "renewed.mp4") as dispatch, \
-                            patch.object(parser, "_catalog_original_candidate", side_effect=AssertionError("catalog used")), \
-                            patch("original_parser.client._remember_original_record"):
+                            patch.object(parser, "_dispatch_official_original", return_value=CDN + "renewed.mp4") as dispatch:
                         result = parser.parse(WORK)
                     self.assertEqual(result["data"]["url"], CDN + "renewed.mp4")
                     self.assertEqual(result["data"]["source_evidence"], "official_quality")

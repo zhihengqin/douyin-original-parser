@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from original_parser.client import OriginalParser, ParseError, _valid_original_record
+from original_parser.client import OriginalParser, ParseError
 from tests.test_incomplete_mp4_metadata import respond_with
 from tests.test_parser import mp4, verified_result
 from tests.test_source_pipeline import CDN, WORK, detail, payload, source_row
@@ -19,14 +19,11 @@ class SingleOriginalTests(unittest.TestCase):
             with self.subTest(has_audio=has_audio), OriginalParser(auto_guest=False) as parser, \
                     patch.object(parser, "detail", return_value=work), \
                     patch.object(parser, "_json", return_value=payload([source_row(quality="normal")])), \
-                    patch.object(parser, "_catalog_original_candidate", return_value=None), \
-                    patch.object(parser, "_get", side_effect=respond_with(body)), \
-                    patch("original_parser.client._remember_original_record") as remember:
+                    patch.object(parser, "_get", side_effect=respond_with(body)):
                 if not has_audio:
                     with self.assertRaises(ParseError) as caught:
                         parser.parse(WORK)
                     self.assertEqual(caught.exception.code, "source_unavailable")
-                    remember.assert_not_called()
                     continue
                 result = parser.parse(WORK)
                 data = result["data"]
@@ -67,10 +64,3 @@ class SingleOriginalTests(unittest.TestCase):
                 self.assertEqual(list(Path(folder).iterdir()), [])
                 refresh.assert_not_called()
                 get.assert_not_called()
-
-    def test_historical_default_playback_record_is_never_an_original(self):
-        record = dict(aweme_id=WORK, file_id="v01234567890", video_id="v01234567890",
-                      file_hash="a" * 32, duration_seconds=2, size=1000, width=1920, height=1080,
-                      verified_by="official_play_default_and_mp4_probe")
-        for allow_external in (False, True):
-            self.assertFalse(_valid_original_record(record, allow_external=allow_external))

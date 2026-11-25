@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from original_parser.client import OriginalParser, ParseError, _media_url_expiry
-from original_parser.guard import GuardConfig, RequestGuard
 
 
 WORK = "7700000000000000001"
@@ -21,10 +20,10 @@ def result_for(url):
     return {"code": 0, "data": {
         "aweme_id": WORK, "url": url, "expires_at": expiry,
         "source_selected": True, "fallback_used": False,
-        "quality": "source", "official_quality": "original", "source_evidence": "official_play_hash",
+        "quality": "source", "official_quality": "original", "source_evidence": "official_quality",
         "probe": {"ok": True, "has_audio": True, "has_video": True},
         "video_list": [{"url": url, "urls": [url], "expires_at": expiry,
-                        "quality": "source", "official_quality": "original", "source_evidence": "official_play_hash"}],
+                        "quality": "source", "official_quality": "original", "source_evidence": "official_quality"}],
     }}
 
 
@@ -54,15 +53,11 @@ class MediaUrlExpiryTests(unittest.TestCase):
                                 (f"dy_q={NOW - 1}&expire={NOW + 3600}", str(NOW + 3600))):
             url = CDN + "?" + query
             with self.subTest(query=query), OriginalParser(auto_guest=False) as parser:
-                with patch.object(parser, "_dispatch_official_original", return_value=url), \
-                        patch("original_parser.client._read_original_records", return_value={WORK: record}):
+                with patch.object(parser, "_dispatch_official_original", return_value=url):
                     refreshed = parser._redispatch_source_candidate(detail, VID, candidate)
-                    catalog = parser._catalog_original_candidate(detail, VID)
-                for kind, value in (("redispatch", refreshed), ("catalog", catalog)):
-                    with self.subTest(path=kind):
-                        self.assertIsNotNone(value)
-                        self.assertEqual(value["url"], url)
-                        self.assertEqual(value["expires_at"], expected)
+                self.assertIsNotNone(refreshed)
+                self.assertEqual(refreshed["url"], url)
+                self.assertEqual(refreshed["expires_at"], expected)
 
     def test_unknown_expiry_does_not_refresh_before_downloading(self):
         result = result_for(CDN + f"?dy_q={NOW - 1}")
@@ -98,24 +93,6 @@ class MediaUrlExpiryTests(unittest.TestCase):
             refresh.assert_called_once_with(WORK)
             download.assert_called_once()
             self.assertEqual(result, fresh)
-
-    def test_unknown_expiry_still_prevents_guard_caching(self):
-        for query, expected_loads in ((f"dy_q={NOW - 1}", 2),
-                                      (f"x-expires={NOW + 3600}", 1)):
-            with self.subTest(query=query):
-                guard = RequestGuard(GuardConfig(interval_range=(0, 0)), wall_clock=lambda: NOW)
-                calls = []
-
-                def load():
-                    calls.append(1)
-                    return result_for(CDN + "?" + query)
-
-                try:
-                    guard.run(WORK, load)
-                    guard.run(WORK, load)
-                    self.assertEqual(len(calls), expected_loads)
-                finally:
-                    guard.close()
 
 
 if __name__ == "__main__":

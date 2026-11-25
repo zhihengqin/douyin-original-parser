@@ -6,12 +6,9 @@ import base64
 import hashlib
 import json
 import logging
-import os
 import re
 import ssl
-import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
@@ -28,16 +25,6 @@ MAX_JSON_BYTES = 8 * 1024 * 1024
 logger = logging.getLogger(__name__)
 GUEST_RETRY_CODES = frozenset(("credentials_required", "credentials_rejected",
                                "upstream_empty_response", "upstream_non_json"))
-# 可信原片记录的来源标记。两种都必须已完成官方入口分发确认与 MP4 媒体校验：
-#   official_fplay_and_mp4_probe          官方 fplay 直接下发 original/source 档位
-#                                         （身份由平台自己给出，默认参与生产）
-#   official_play_hash_from_verified_asset 外部资产哈希经官方分发重签并核对
-#                                         （仅历史补救用，默认不参与，需显式开启；
-#                                          它无法由作品 ID 自身推出，不属于首次发现）
-OFFICIAL_PROVENANCE = "official_fplay_and_mp4_probe"
-EXTERNAL_ASSET_PROVENANCE = "official_play_hash_from_verified_asset"
-# 默认播放档从未确认原画身份；旧版把它登记进本地记录也不能作为恢复依据。
-VERIFIED_PROVENANCE = frozenset((OFFICIAL_PROVENANCE, EXTERNAL_ASSET_PROVENANCE))
 # requests normally wraps OpenSSL failures in ``requests.exceptions.SSLError``.
 # A few response adapters expose the underlying ``ssl.SSLError`` directly,
 # especially while reading a streamed body, so keep both in every transport
@@ -45,25 +32,12 @@ VERIFIED_PROVENANCE = frozenset((OFFICIAL_PROVENANCE, EXTERNAL_ASSET_PROVENANCE)
 _REQUEST_ERRORS = (requests.RequestException, ssl.SSLError)
 
 
-def _external_asset_recovery_enabled(allow_external: bool | None = None) -> bool:
-    """外部资产哈希恢复默认关闭，避免把非平台下发的身份当常规取址。
-
-    allow_external 为 True/False 时按调用方显式选择；None 时跟随环境变量。
-    """
-    if allow_external is not None:
-        return bool(allow_external)
-    return os.environ.get("DOUYIN_ALLOW_EXTERNAL_ASSET_RECOVERY", "").strip().lower() in (
-        "1", "true", "yes")
-_ORIGINAL_METADATA_LOCK = threading.Lock()
-_DEFAULT_ORIGINAL_METADATA = Path(__file__).resolve().parents[1] / "original_metadata.json"
 PLATFORM_HOSTS = ("douyin.com", "iesdouyin.com")
 # 备用目录接口的主机并不固定，这里只保留官方域名范围，不约束 aid、路径或 CDN 桶。
 CATALOG_API_HOSTS = ("snssdk.com", "douyin.com", "iesdouyin.com", "amemv.com",
                      "bytedance.com", "bytedanceapi.com", "volcengineapi.com")
-# 保留历史域名集合供离线研究工具使用，生产原画取址及下载不再按此集合筛选。
-MEDIA_HOSTS = ("douyinvod.com", "douyin.com", "iesdouyin.com", "snssdk.com",
-               "amemv.com", "ixigua.com", "365yg.com", "toutiaovod.com", "bytecdn.cn", "bytecdn.com",
-               "bytedance.com", "bytedance.net", "bytednsdoc.com", "pstatp.com", "zjcdn.com")
+FPLAY_FID_SPACE_SIZE = 65536
+FPLAY_FID_CHUNK_SIZE = 2048
 
 
 class ParseError(RuntimeError):
@@ -87,7 +61,7 @@ def require_single_original(result: dict) -> dict:
             download = data.get("download")
             if (type(result.get("code")) is int and result["code"] == 0 and data.get("source_selected") is True
                     and data.get("fallback_used") is False and data.get("quality") == row.get("quality") == "source"
-                    and evidence in ("official_quality", "official_play_hash")
+                    and evidence == "official_quality"
                     and quality in ("original", "source") and quality == row.get("official_quality")
                     and evidence == row.get("source_evidence")
                     and isinstance(data.get("url"), str) and data["url"] and data["url"] == row.get("url")
@@ -108,6 +82,23 @@ def _verified_video_track(media: dict) -> dict:
     if min(track.get("width", 0), track.get("height", 0)) <= 0:
         raise ParseError("incomplete_media", "无法从 MP4 视频轨确认有效分辨率")
     return track
+
+
+def _declared_dimension(value) -> int:
+    """内部用 0 表示目录未提供尺寸，目录实际声明的零值仍然无效。"""
+    if value is None:
+        return 0
+    pixels = int(value)
+    if pixels <= 0 or isinstance(value, bool) or (isinstance(value, float) and value != pixels):
+        raise ValueError("invalid dimension")
+    return pixels
+
+
+def _check_dimensions(candidate: dict, track: dict) -> None:
+    for axis in ("width", "height"):
+        declared = candidate.get(axis)
+        if declared not in (None, 0) and declared != track[axis]:
+            raise ParseError("identity_mismatch", "实际 MP4 分辨率与视频元数据不一致")
 
 
 def _exception_chain(error: BaseException):
@@ -193,86 +184,6 @@ def check_url(url: str, suffixes: tuple[str, ...] | None = None) -> str:
                    else "视频地址必须是有效的HTTP或HTTPS地址")
         raise ParseError("invalid_url", message)
     return url
-
-
-def _original_metadata_path() -> Path:
-    configured = os.environ.get("DOUYIN_ORIGINAL_METADATA_FILE", "").strip()
-    return Path(configured).expanduser() if configured else _DEFAULT_ORIGINAL_METADATA
-
-
-def _valid_original_record(record: object, allow_external: bool | None = None) -> bool:
-    if not isinstance(record, dict):
-        return False
-    if not re.fullmatch(r"\d{15,22}", str(record.get("aweme_id") or "")):
-        return False
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{10,128}", str(record.get("video_id") or "")):
-        return False
-    if not re.fullmatch(r"[a-fA-F0-9]{32}", str(record.get("file_hash") or "")):
-        return False
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{10,128}", str(record.get("file_id") or "")):
-        return False
-    provenance = record.get("verified_by")
-    if provenance not in VERIFIED_PROVENANCE:
-        return False
-    if provenance == EXTERNAL_ASSET_PROVENANCE and not _external_asset_recovery_enabled(allow_external):
-        return False
-    try:
-        size = int(record.get("size") or 0)
-        width = int(record.get("width") or 0)
-        height = int(record.get("height") or 0)
-        duration = float(record.get("duration_seconds") or 0)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return size > 0 and width > 0 and height > 0 and duration > 0
-
-
-def _read_original_records(path: Path | None = None,
-                           allow_external: bool | None = None) -> dict[str, dict]:
-    paths = [path] if path is not None else [_DEFAULT_ORIGINAL_METADATA]
-    configured = _original_metadata_path()
-    if configured not in paths:
-        paths.append(configured)
-    records = {}
-    for source in paths:
-        try:
-            raw = json.loads(source.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeError):
-            continue
-        rows = raw.get("records") if isinstance(raw, dict) else raw
-        if isinstance(rows, list):
-            records.update({str(row["aweme_id"]): dict(row)
-                            for row in rows if _valid_original_record(row, allow_external)})
-    return records
-
-
-def _remember_original_record(record: dict, path: Path | None = None,
-                              allow_external: bool | None = None) -> None:
-    """保存已完成官方媒体校验的原画元数据，不保存临时签名 URL。"""
-    if not _valid_original_record(record, allow_external):
-        return
-    path = path or _original_metadata_path()
-    with _ORIGINAL_METADATA_LOCK:
-        # 重写整个文件时必须把所有已存记录都读出来（含默认被策略挡住的外部来源记录），
-        # 否则一次写入会把它们悄悄丢掉。
-        rows = _read_original_records(path, allow_external=True)
-        rows[str(record["aweme_id"])] = dict(record)
-        payload = {"version": 1, "records": sorted(rows.values(), key=lambda row: row["aweme_id"])}
-        temporary = None
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent,
-                                             prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
-                temporary = Path(stream.name)
-                json.dump(payload, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-            os.replace(temporary, path)
-        except OSError as exc:
-            logger.info("original_metadata_write_skipped reason=%s", type(exc).__name__)
-            if temporary:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
 
 
 def id_from_url(url: str) -> str | None:
@@ -378,29 +289,15 @@ def signed_headers(query: str | None) -> dict[str, str]:
 class OriginalParser:
     def __init__(self, *, timeout: float = 20, cookies: dict | None = None,
                  user_agent: str | None = None, auto_guest: bool = True,
-                 detail_mode: str = "http", browser_profile: str = "windows",
-                 refresh_guest_on_rejection: bool = True,
-                 allow_external_asset_recovery: bool | None = None):
-        if detail_mode not in ("http", "browser"):
-            raise ValueError("detail_mode 必须是 http 或 browser")
-        if browser_profile not in ("current", "native", "windows"):
-            raise ValueError("browser_profile 必须是 current、native 或 windows")
-        if detail_mode == "browser" and (cookies is not None or not auto_guest):
-            raise ValueError("浏览器页面解析模式仅支持自动访客，不能同时指定外部 Cookie 或关闭自动访客")
-        self.allow_external_asset_recovery = allow_external_asset_recovery
-        self.catalog_blocked_external = False
-        self._signer = None
-        self._signer_ua = None
+                 refresh_guest_on_rejection: bool = True):
         self.timeout = timeout
-        self.detail_mode = detail_mode
-        self.browser_profile = browser_profile
         self.refresh_guest_on_rejection = refresh_guest_on_rejection
         self.auto_guest = auto_guest and not cookies
         self.cookies = dict(cookies or {})
         self.user_agent = user_agent or DETAIL_UA
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": self.user_agent, "Referer": "https://www.douyin.com/"})
-        if self.auto_guest and detail_mode == "http":
+        if self.auto_guest:
             guest = cached_guest()
             if guest:
                 self.cookies, self.user_agent = guest
@@ -414,7 +311,7 @@ class OriginalParser:
     def __exit__(self, *_):
         self.session.close()
 
-    def _get(self, url, *, hosts=None, headers=None):
+    def _get(self, url, *, hosts=None, headers=None, stage="平台"):
         from urllib.parse import urljoin
         for _ in range(6):
             check_url(url, hosts)
@@ -422,7 +319,7 @@ class OriginalParser:
                 response = self.session.get(url, headers=headers, stream=True,
                                             allow_redirects=False, timeout=self.timeout)
             except _REQUEST_ERRORS as exc:
-                raise _request_parse_error(exc, stage="平台") from exc
+                raise _request_parse_error(exc, stage=stage) from exc
             if response.status_code in (301, 302, 303, 307, 308):
                 location = response.headers.get("Location")
                 response.close()
@@ -434,7 +331,7 @@ class OriginalParser:
         raise ParseError("upstream_error", "平台跳转次数超过上限")
 
     def _json(self, url, *, headers=None, stage="平台接口") -> dict:
-        with self._get(url, headers=headers) as response:
+        with self._get(url, headers=headers, stage=stage) as response:
             if response.status_code == 403:
                 try:
                     body = response.raw.read(1024, decode_content=True).decode("utf-8", errors="replace")
@@ -494,12 +391,6 @@ class OriginalParser:
         raise ParseError("invalid_input", "链接中没有找到作品 ID")
 
     def detail(self, aweme_id: str) -> dict:
-        if self.detail_mode == "browser":
-            from .browser_detail import get_browser_detail
-            detail, cookies, user_agent = get_browser_detail(
-                aweme_id, timeout=self.timeout, profile=self.browser_profile)
-            self._use_guest((cookies, user_agent))
-            return detail
         if self.auto_guest and not self.cookies:
             self._use_guest(get_guest())
         try:
@@ -531,29 +422,6 @@ class OriginalParser:
         if not isinstance(detail, dict) or str(detail.get("aweme_id")) != aweme_id:
             raise ParseError("detail_unavailable", "平台未返回该作品详情，作品可能不可见")
         return detail
-
-    def _a_bogus_signer(self):
-        """按当前 UA 取（并缓存）a_bogus 签名器；UA 变了必须重建。"""
-        signer = self._signer
-        if signer is None or self._signer_ua != self.user_agent:
-            try:
-                from .abogus import ABogus
-            except ImportError as exc:
-                raise ParseError(
-                    "dependency_missing",
-                    f"a_bogus 签名依赖加载失败（{exc.name or 'import_error'}）；"
-                    f'请执行 "{sys.executable}" -m pip install -r '
-                    f'"{Path(__file__).resolve().parents[1] / "requirements.txt"}"，'
-                    "完成后重启解析服务") from exc
-            signer = ABogus(user_agent=self.user_agent)
-            self._signer, self._signer_ua = signer, self.user_agent
-        return signer
-
-    def _a_bogus_query(self, params: dict) -> str:
-        """给 www.douyin.com 的 play 接口请求签名，返回完整查询串。"""
-        query = urlencode(params)
-        signed, _ab, _ua, _body = self._a_bogus_signer().generate_abogus(query, "")
-        return signed
 
     @staticmethod
     def _video_rows(model: dict) -> list[dict]:
@@ -595,7 +463,6 @@ class OriginalParser:
 
     def _source_stream_groups(self, detail: dict):
         """按需尝试详情内嵌模型、官方两种选档和原片分发，不预先请求所有路线。"""
-        self.catalog_blocked_external = False
         video = detail.get("video") or {}
         video_id = (video.get("play_addr") or {}).get("uri")
         if not video_id:
@@ -606,7 +473,9 @@ class OriginalParser:
 
         def collect_group(payload):
             data, candidates = self._source_candidates(payload, video_id, allow_missing_urls=True)
-            issued_candidates.extend(dict(candidate) for candidate in candidates)
+            # 目录缺失的尺寸只能从现有 MP4 核实；缺少尺寸的候选不能占用重签身份。
+            issued_candidates.extend(dict(candidate) for candidate in candidates
+                                     if candidate["width"] and candidate["height"])
             playable = [candidate for candidate in candidates if candidate["urls"]]
             if playable:
                 return data, playable
@@ -651,6 +520,18 @@ class OriginalParser:
                 last_error = exc
             else:
                 yield group
+        # 部分作品只下发转码用的 16 位内部 fid；原片 fid 不在默认清单里。
+        # 仅对平台明确签发内部 fid 列表的 fallback 启用有界枚举，避免改变普通接口语义。
+        for request_url in self._internal_fid_catalog_urls(model):
+            payload = self._read_catalog(request_url, "original")
+            try:
+                group = collect_group(payload)
+            except ParseError as exc:
+                if exc.code != "source_unavailable":
+                    raise
+                last_error = exc
+            else:
+                yield group
         # 当前官方回包的原画身份可以直接重新分发，首次解析也不必依赖历史 catalog。
         # 到达这里意味着地址缺失/无法解码，或先前已下发的地址均未通过媒体校验。
         refreshed_identities = set()
@@ -663,14 +544,6 @@ class OriginalParser:
             if refreshed is not None:
                 yield ({"status": 10, "video_id": video_id,
                         "video_duration": refreshed["duration_seconds"]}, [refreshed])
-        # 部分作品的 fplay 回包会暂时只列出转码，但官方分发入口仍接受
-        # 该作品此前已验证过的原片 file_hash。只使用本地可信记录，且仍
-        # 通过官方入口和后续 MP4 校验；没有记录时不猜测哈希。
-        catalog_candidate = self._catalog_original_candidate(detail, video_id)
-        if catalog_candidate is not None:
-            catalog_data = {"status": 10, "video_id": video_id,
-                            "video_duration": catalog_candidate["duration_seconds"]}
-            yield catalog_data, [catalog_candidate]
         if request_urls:
             issued_url = self._issued_catalog_url(model)
             if issued_url not in request_urls:
@@ -688,12 +561,8 @@ class OriginalParser:
         # 此字段是响应中的上下文标记，不能单独解释为何当前未取得原片。
         hdr_note = ("（详情标记 is_source_HDR=1；该标记不能单独确定原片取址失败的原因）"
                     if str(video.get("is_source_HDR")) in ("1", "True") else "")
-        blocked_note = ("（本地已有该作品经官方重签与媒体校验的原片身份记录，"
-                        "外部来源默认屏蔽；加 --allow-external 或设置 "
-                        "DOUYIN_ALLOW_EXTERNAL_ASSET_RECOVERY=1 即可取到原画）"
-                        if self.catalog_blocked_external else "")
         raise ParseError("source_unavailable",
-                         f"获取原画失败：{last_error}{hdr_note}{blocked_note}") from last_error
+                         f"获取原画失败：{last_error}{hdr_note}") from last_error
 
     @staticmethod
     def _issued_catalog_url(model: dict) -> str:
@@ -720,19 +589,51 @@ class OriginalParser:
         return [urlunsplit((p.scheme, p.netloc, p.path, urlencode(params, doseq=True), ""))
                 for params in (original_params, source_params)]
 
+    @staticmethod
+    def _internal_fid_catalog_urls(model: dict) -> list[str]:
+        """枚举平台签发的 16 位内部 fid，找回未列入默认清单的原片档。"""
+        try:
+            parts = urlsplit(OriginalParser._issued_catalog_url(model))
+        except ParseError:
+            return []
+        issued = parse_qs(parts.query, keep_blank_values=True)
+        encoded_fids = issued.get("force_fids", [])
+        if len(encoded_fids) != 1:
+            return []
+        try:
+            decoded = base64.b64decode(encoded_fids[0], validate=True).decode("ascii")
+        except (ValueError, UnicodeError):
+            return []
+        fids = decoded.split(";")
+        if not fids or any(re.fullmatch(r"[0-9a-fA-F]{4}", fid) is None for fid in fids):
+            return []
+        urls = []
+        now_ms = time.time_ns() // 1000000
+        now_seconds = int(time.time())
+        for index, start in enumerate(range(0, FPLAY_FID_SPACE_SIZE, FPLAY_FID_CHUNK_SIZE)):
+            params = {key: list(values) for key, values in issued.items()}
+            chunk = [f"{value:04x}" for value in range(start, start + FPLAY_FID_CHUNK_SIZE)]
+            params["force_fids"] = [base64.b64encode(";".join(chunk).encode("ascii")).decode("ascii")]
+            params["_rticket"] = [str(now_ms + index)]
+            params["ts"] = [str(now_seconds)]
+            urls.append(urlunsplit((parts.scheme, parts.netloc, parts.path,
+                                    urlencode(params, doseq=True), "")))
+        return urls
+
     def _redispatch_source_candidate(self, detail: dict, video_id: str, candidate: dict) -> dict | None:
         """只使用本次官方 original/source 回包的身份刷新过期地址，仍须后续 probe。"""
+        file_hash = candidate.get("file_hash")
+        if not isinstance(file_hash, str) or re.fullmatch(r"[a-fA-F0-9]{32}", file_hash) is None:
+            return None
+        if not candidate.get("file_id") or not candidate.get("size"):
+            return None
         record = {
             "aweme_id": str(detail.get("aweme_id") or ""), "video_id": video_id,
             "file_id": candidate.get("file_id") or video_id,
-            "file_hash": candidate.get("file_hash"), "size": candidate.get("size"),
+            "file_hash": file_hash, "size": candidate.get("size"),
             "width": candidate.get("width"), "height": candidate.get("height"),
             "duration_seconds": candidate.get("duration_seconds"),
-            "verified_by": OFFICIAL_PROVENANCE,
         }
-        # 仅借用记录格式校验；这里还没有完成媒体核验，不写入任何可信记录。
-        if not _valid_original_record(record):
-            return None
         url = self._dispatch_official_original(record)
         if url is None:
             return None
@@ -780,7 +681,7 @@ class OriginalParser:
                     return None
                 size = int(match.group(1))
                 if size != int(record["size"]):
-                    logger.info("original_metadata_rejected aweme_id=%s reason=size_mismatch",
+                    logger.info("original_size_mismatch aweme_id=%s reason=size_mismatch",
                                 record.get("aweme_id"))
                     return None
                 final_url = response.url
@@ -788,165 +689,6 @@ class OriginalParser:
                 return final_url
         except (requests.RequestException, OSError, ValueError) as exc:
             raise _request_parse_error(exc, stage="官方原片分发接口") from exc
-
-    def _media_head(self, url: str) -> tuple[int, str, str | None]:
-        """读媒体首 16 字节：返回（总字节数、最终地址、响应头里的 Content-MD5）。"""
-        with self._get(url, headers={"Range": "bytes=0-15", "Accept-Encoding": "identity"}) as response:
-            if response.status_code != 206:
-                raise ParseError("probe_failed", "该地址不支持有效的范围读取")
-            match = re.fullmatch(r"bytes 0-15/(\d+)", response.headers.get("Content-Range", ""))
-            if not match:
-                raise ParseError("probe_failed", "该地址的 Content-Range 不符合单文件语义")
-            size = int(match.group(1))
-            try:
-                first = response.raw.read(16, decode_content=False)
-            except _REQUEST_ERRORS as exc:
-                raise _request_parse_error(exc, stage="媒体响应读取") from exc
-            if first[4:8] != b"ftyp":
-                raise ParseError("identity_mismatch", "该地址响应不是 MP4 文件")
-            final_url = response.url
-            check_url(final_url)
-            return size, final_url, response.headers.get("Content-MD5")
-
-    def _hash_media(self, url: str, size: int) -> str:
-        """流式读完整文件计算 MD5，用于缺少 Content-MD5 响应的边缘。"""
-        digest = hashlib.md5()
-        received = 0
-        with self._get(url, headers={"Accept-Encoding": "identity"}) as response:
-            if response.status_code != 200:
-                raise ParseError("probe_failed", f"下载媒体返回 HTTP {response.status_code}")
-            try:
-                for chunk in response.iter_content(1 << 20):
-                    digest.update(chunk)
-                    received += len(chunk)
-            except _REQUEST_ERRORS as exc:
-                raise _request_parse_error(exc, stage="媒体哈希读取") from exc
-        if received != size:
-            raise ParseError("size_mismatch", "下载字节数与声明大小不一致")
-        return digest.hexdigest()
-
-    def register_external_original(self, text: str, media_url: str) -> dict:
-        """把一条一次性原片直链核验后登记为本地原片身份记录。
-
-        只做三件事：核验该地址是完整 MP4 且与作品详情对得上、取整文件 MD5、
-        用该 MD5 打官方原片分发确认平台认可。登记后仍按外部来源对待，
-        默认策略不参与取址（需要 --allow-external）。
-        """
-        aweme_id = self.resolve_id(text)
-        check_url(media_url)
-        detail = self.detail(aweme_id)
-        video = detail.get("video") or {}
-        addr = video.get("play_addr") or {}
-        video_id = str(addr.get("uri") or "")
-        if not video_id:
-            raise ParseError("source_unavailable", "作品详情缺少视频标识，无法登记原片身份")
-        expected_duration = int(video.get("duration") or 0) / 1000
-        size, final_url, header_md5 = self._media_head(media_url)
-        logger.info("register_original_head aweme_id=%s size=%d", aweme_id, size)
-
-        def read_at(offset, count):
-            with self._get(final_url, headers={"Range": f"bytes={offset}-{offset + count - 1}"}) as r:
-                expected = f"bytes {offset}-{offset + count - 1}/{size}"
-                if r.status_code != 206 or r.headers.get("Content-Range") != expected:
-                    raise ParseError("probe_failed", "登记校验时范围读取响应不一致")
-                try:
-                    return r.raw.read(count, decode_content=False)
-                except _REQUEST_ERRORS as exc:
-                    raise _request_parse_error(exc, stage="媒体响应读取") from exc
-
-        media = inspect_mp4(read_at, size)
-        video_track = _verified_video_track(media)
-        if expected_duration and abs(media["duration_seconds"] - expected_duration) > 1:
-            raise ParseError("identity_mismatch",
-                             f"该地址时长 {media['duration_seconds']:.3f} 秒与作品详情 "
-                             f"{expected_duration:.3f} 秒不一致")
-        width, height = int(video_track["width"]), int(video_track["height"])
-
-        # 防止把平台自己的转码档当原片登记：转码档尺寸在详情里都是已知的。
-        declared = {int(addr.get("data_size") or 0)}
-        for gear in (video.get("play_addr_h264"), video.get("play_addr_265")):
-            declared.add(int((gear or {}).get("data_size") or 0))
-        for gear in (video.get("bit_rate") or []):
-            declared.add(int((gear.get("play_addr") or {}).get("data_size") or 0))
-        declared.discard(0)
-        if size in declared:
-            raise ParseError("identity_mismatch",
-                             f"{size:,} 字节正是详情里已有的转码档大小，该地址不是原片")
-
-        if header_md5:
-            try:
-                md5_hex = base64.b64decode(header_md5).hex()
-            except (ValueError, TypeError):
-                md5_hex = self._hash_media(final_url, size)
-        else:
-            md5_hex = self._hash_media(final_url, size)
-        if not re.fullmatch(r"[a-fA-F0-9]{32}", md5_hex):
-            raise ParseError("probe_failed", "无法取得该媒体的整文件 MD5")
-
-        record = {
-            "aweme_id": aweme_id,
-            "video_id": video_id,
-            "file_id": video_id,
-            "file_hash": md5_hex.lower(),
-            "size": size,
-            "width": width,
-            "height": height,
-            "duration_seconds": round(float(media["duration_seconds"]), 3),
-            "bit_rate": round(size * 8 / media["duration_seconds"]),
-            "codec": (video_track.get("codec") or "").lower() or None,
-            "fps": None,
-            "verified_by": EXTERNAL_ASSET_PROVENANCE,
-            "registered_from": urlsplit(final_url).netloc,
-            "registered_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        }
-        relay_url = self._dispatch_official_original(record)
-        if relay_url is None:
-            raise ParseError("source_unavailable",
-                             "官方原片分发接口不认这个整文件 MD5（未返回同大小 MP4）；"
-                             "该地址不是平台可重签的原片对象")
-        record["relay_verified"] = True
-        _remember_original_record(record, allow_external=True)
-        logger.info("register_original_saved aweme_id=%s size=%d", aweme_id, size)
-        return {"record": record, "relay_url": relay_url, "media": media}
-
-    def _catalog_original_candidate(self, detail: dict, video_id: str) -> dict | None:
-        aweme_id = str(detail.get("aweme_id") or "")
-        self.catalog_blocked_external = False
-        record = _read_original_records(
-            allow_external=self.allow_external_asset_recovery).get(aweme_id)
-        if record is None:
-            # 只在策略把已有记录挡掉时才多读一次，用于给调用方可执行的提示；
-            # 诊断/对照流程重写本方法后不会触碰 catalog。
-            if not _external_asset_recovery_enabled(self.allow_external_asset_recovery):
-                blocked = _read_original_records(allow_external=True).get(aweme_id)
-                self.catalog_blocked_external = bool(
-                    blocked is not None and blocked.get("video_id") == video_id)
-            return None
-        if record is None or record.get("video_id") != video_id:
-            return None
-        file_id = str(record.get("file_id") or video_id)
-        final_url = self._dispatch_official_original(record)
-        if final_url is None:
-            return None
-        expires_at = _media_url_expiry(final_url)
-        return {
-            "url": final_url,
-            "urls": [final_url],
-            "quality": "source",
-            "level": "原画（官方原片分发）",
-            "official_quality": "original",
-            "file_id": file_id,
-            "size": int(record["size"]),
-            "source_evidence": "official_play_hash",
-            "width": int(record["width"]),
-            "height": int(record["height"]),
-            "bit_rate": int(record.get("bit_rate") or 0),
-            "codec": record.get("codec"),
-            "fps": record.get("fps"),
-            "file_hash": str(record["file_hash"]).lower(),
-            "expires_at": expires_at,
-            "duration_seconds": float(record["duration_seconds"]),
-        }
 
     @staticmethod
     def _candidate_rank(candidate: dict) -> tuple:
@@ -986,9 +728,10 @@ class OriginalParser:
                 rejected["带媒体加密标记"] += 1
                 continue
             try:
-                width, height = int(row.get("vwidth") or 0), int(row.get("vheight") or 0)
+                width = _declared_dimension(row.get("vwidth"))
+                height = _declared_dimension(row.get("vheight"))
                 size, bit_rate = int(row.get("size") or 0), int(row.get("bitrate") or 0)
-                if min(width, height, size) <= 0 or bit_rate < 0:
+                if size <= 0 or bit_rate < 0:
                     raise ValueError("invalid_metadata")
             except (TypeError, ValueError, OverflowError):
                 rejected["视频元数据异常"] += 1
@@ -1030,7 +773,7 @@ class OriginalParser:
         if not candidates:
             reasons = "、".join(f"{reason} {count} 项" for reason, count in rejected.items() if count)
             if not source_count:
-                message = "原画接口未返回 original/source 原画档位"
+                message = f"当前目录返回 {len(rows)} 条视频记录，未返回 original/source 原画档位"
             else:
                 message = f"原画接口返回了 {source_count} 个原画档位，但没有可用的完整 MP4 地址：{reasons}"
             raise ParseError("source_unavailable", message)
@@ -1062,6 +805,9 @@ class OriginalParser:
                     raise ParseError("size_mismatch", "CDN 实际大小与视频元数据不一致")
 
                 def read_at(offset, count, media_url=final_url, media_size=size):
+                    # The first box header was already fetched and checked above.
+                    if offset == 0 and count == 16 and len(first) == 16:
+                        return first
                     with self._get(media_url, headers={"Range": f"bytes={offset}-{offset + count - 1}"}) as r:
                         if r.status_code == 444:
                             raise ParseError("upstream_forbidden", "媒体接口拒绝了范围读取")
@@ -1080,14 +826,8 @@ class OriginalParser:
                 expected_duration = float(candidate.get("duration_seconds") or 0)
                 if expected_duration and abs(media["duration_seconds"] - expected_duration) > 1:
                     raise ParseError("identity_mismatch", "实际 MP4 时长与视频元数据不一致")
-                declared = (candidate.get("width"), candidate.get("height"))
-                if declared[0] and declared[1]:
-                    if (video_track.get("width"), video_track.get("height")) != declared:
-                        raise ParseError("identity_mismatch", "实际 MP4 分辨率与视频元数据不一致")
-                else:
-                    # 未声明的分辨率从真实容器回填；分辨率本身不是原画身份证据。
-                    candidate["width"] = video_track["width"]
-                    candidate["height"] = video_track["height"]
+                _check_dimensions(candidate, video_track)
+                candidate["width"], candidate["height"] = video_track["width"], video_track["height"]
                 candidate["url"] = final_url
                 return {"ok": True, "actual_size": size, **media}
             except (ParseError, ValueError, requests.RequestException, OSError) as exc:
@@ -1156,30 +896,15 @@ class OriginalParser:
             "source_selected": True, "fallback_used": False,
             "quality": selected["quality"], "official_quality": selected["official_quality"],
             "source_evidence": selected.get("source_evidence"),
-            "level": selected["level"], "reference_match": None,
+            "level": selected["level"],
             "video_list": [selected], "probe": probe,
             "cost_ms": round((time.monotonic() - started) * 1000),
         }}
 
         require_single_original(result)
-        if selected["source_evidence"] == "official_quality":
-            _remember_original_record({
-                "aweme_id": aweme_id,
-                "video_id": detail["video"]["play_addr"]["uri"],
-                "file_id": selected.get("file_id") or detail["video"]["play_addr"]["uri"],
-                "file_hash": selected.get("file_hash"),
-                "size": selected.get("size"),
-                "width": selected.get("width"),
-                "height": selected.get("height"),
-                "duration_seconds": probe.get("duration_seconds") or selected.get("duration_seconds"),
-                "bit_rate": selected.get("bit_rate"),
-                "codec": selected.get("codec"),
-                "fps": selected.get("fps"),
-                "verified_by": "official_fplay_and_mp4_probe",
-            })
         return result
 
-    def download(self, result: dict, destination: Path, *, reference: Path | None = None,
+    def download(self, result: dict, destination: Path,
                  max_bytes: int = 2 * 1024**3) -> dict:
         """仅下载已校验的单文件原画；过期或镜像不可用时顶多重新解析一次。"""
         data = require_single_original(result)
@@ -1197,14 +922,14 @@ class OriginalParser:
         if refreshed:
             refresh()
         try:
-            return self._download_once(result, destination, reference=reference, max_bytes=max_bytes)
+            return self._download_once(result, destination, max_bytes=max_bytes)
         except ParseError as exc:
             if refreshed or exc.code != "download_failed":
                 raise
             refresh()
-            return self._download_once(result, destination, reference=reference, max_bytes=max_bytes)
+            return self._download_once(result, destination, max_bytes=max_bytes)
 
-    def _download_once(self, result: dict, destination: Path, *, reference: Path | None = None,
+    def _download_once(self, result: dict, destination: Path,
                        max_bytes: int = 2 * 1024**3) -> dict:
         data = require_single_original(result)
         if destination.exists():
@@ -1248,17 +973,7 @@ class OriginalParser:
                 expected_duration = float(candidate.get("duration_seconds") or 0)
                 if expected_duration and abs(media["duration_seconds"] - expected_duration) > 1:
                     raise ParseError("identity_mismatch", "完整文件时长与视频元数据不一致")
-                if candidate.get("width") and candidate.get("height"):
-                    if (video_track.get("width"), video_track.get("height")) != (candidate["width"], candidate["height"]):
-                        raise ParseError("identity_mismatch", "完整文件分辨率与视频元数据不一致")
-                reference_match, reference_sha = None, None
-                if reference:
-                    with reference.open("rb") as stream:
-                        h = hashlib.sha256()
-                        for block in iter(lambda: stream.read(1024 * 1024), b""):
-                            h.update(block)
-                    reference_sha = h.hexdigest()
-                    reference_match = total == reference.stat().st_size and sha.hexdigest() == reference_sha
+                _check_dimensions(candidate, video_track)
                 # 使用排他创建，避免覆盖用户文件；同目录临时文件校验完成后才复制到目标。
                 import shutil
                 with destination.open("xb") as stream, temporary.open("rb") as source:
@@ -1270,8 +985,7 @@ class OriginalParser:
                         raise
                 record = {"path": str(destination.resolve()), "bytes": total, "md5": md5.hexdigest(),
                           "sha256": sha.hexdigest(), "official_hash_match": True if official_md5 else None,
-                          "reference_match": reference_match, "reference_sha256": reference_sha, "media": media}
-                result["data"]["reference_match"] = reference_match
+                          "media": media}
                 result["data"]["download"] = record
                 return record
             except (_REQUEST_ERRORS + (ParseError,)) as exc:

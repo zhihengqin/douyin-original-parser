@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from original_parser.client import OriginalParser, ParseError
-from tests.test_parser import AWEME, VID, Response, mp4, verified_result
+from tests.test_parser import Response, mp4, verified_result
+from tests.test_source_pipeline import WORK, detail as source_detail, payload, source_row
 
 
 MEDIA_URL = "https://v11.douyinvod.com/fixture.mp4"
@@ -34,6 +35,41 @@ def candidate(content):
 
 
 class IncompleteMediaTests(unittest.TestCase):
+    def test_parse_measures_dimensions_omitted_from_official_source(self):
+        content = mp4()
+        for declared in ({}, {"vwidth": "1920"}, {"vheight": 1080}, {"vwidth": None, "vheight": None}):
+            row = source_row(size=len(content))
+            del row["vwidth"], row["vheight"]
+            row.update(declared)
+            with self.subTest(declared=declared), OriginalParser(auto_guest=False) as parser, \
+                    patch.object(parser, "detail", return_value=source_detail([row])), \
+                    patch.object(parser, "_json", side_effect=AssertionError("unexpected catalog request")), \
+                    patch.object(parser, "_get", side_effect=respond_with(content)):
+                data = parser.parse(WORK)["data"]
+            self.assertEqual((data["width"], data["height"]), (1920, 1080))
+            self.assertEqual(data["source_evidence"], "official_quality")
+
+    def test_single_declared_dimension_must_match_at_probe_and_download(self):
+        content = mp4()
+        for axis, wrong in (("width", 1280), ("height", 720)):
+            with self.subTest(axis=axis), tempfile.TemporaryDirectory() as folder, \
+                    OriginalParser(auto_guest=False) as parser, \
+                    patch.object(parser, "_get", side_effect=respond_with(content)):
+                row = {**candidate(content), axis: wrong}
+                with self.assertRaisesRegex(ParseError, "分辨率") as caught:
+                    parser.probe(row)
+                self.assertEqual(caught.exception.code, "probe_failed")
+                with self.assertRaisesRegex(ParseError, "分辨率"):
+                    parser._download_once(verified_result(row), Path(folder) / "out.mp4")
+                self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_invalid_declared_dimensions_are_not_treated_as_missing(self):
+        with OriginalParser(auto_guest=False) as parser:
+            for value in (0, -1, "", "1080p", True, 1920.5):
+                with self.subTest(value=value), self.assertRaisesRegex(ParseError, "视频元数据异常"):
+                    response = payload([{**source_row(), "vwidth": value}])
+                    parser._source_candidates(response, response["video_info"]["data"]["video_id"])
+
     def test_probe_rejects_unverifiable_container(self):
         for name, content in incomplete_media():
             with self.subTest(case=name), OriginalParser(auto_guest=False) as parser, \
@@ -43,18 +79,6 @@ class IncompleteMediaTests(unittest.TestCase):
                     parser.probe(row)
                 self.assertEqual(caught.exception.code, "incomplete_media")
                 self.assertNotIn("url", row)
-
-    def test_registration_rejects_metadata_before_writing(self):
-        detail = {"aweme_id": AWEME, "video": {"play_addr": {"uri": VID}, "duration": 2000}}
-        for name, content in incomplete_media():
-            with self.subTest(case=name), OriginalParser(auto_guest=False) as parser, \
-                    patch.object(parser, "detail", return_value=detail), \
-                    patch.object(parser, "_get", side_effect=respond_with(content)), \
-                    patch("original_parser.client._remember_original_record") as remember:
-                with self.assertRaises(ParseError) as caught:
-                    parser.register_external_original(AWEME, MEDIA_URL)
-                self.assertEqual(caught.exception.code, "incomplete_media")
-                remember.assert_not_called()
 
     def test_download_does_not_publish_when_hash_matches_but_metadata_is_missing(self):
         for name, content in incomplete_media():
