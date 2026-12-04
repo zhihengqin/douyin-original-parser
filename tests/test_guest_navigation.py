@@ -1,5 +1,7 @@
+import tempfile
 import unittest
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from playwright.sync_api import Error, TimeoutError as BrowserTimeout
@@ -94,6 +96,15 @@ class GuestNavigationTests(unittest.TestCase):
             with self.assertRaises(ParseError) as caught:
                 guest._earn_guest()
         self.assertEqual(caught.exception.code, "guest_setup_required")
+
+    def test_disk_guest_cache_roundtrip(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(guest, "CACHE_ROOT", Path(folder)), \
+                patch.object(guest, "GUEST_CACHE_FILE", Path(folder) / "guest.json"):
+            guest._write_disk_guest({"ttwid": "t", "UIFID_TEMP": "u"})
+            cookies, user_agent = guest._read_disk_guest()
+        self.assertEqual(cookies, {"ttwid": "t", "UIFID_TEMP": "u"})
+        self.assertEqual(user_agent, guest.USER_AGENT)
 
 
 if __name__ == "__main__":

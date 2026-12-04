@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from original_parser import guest
 from original_parser.client import (OriginalParser, ParseError, id_from_url, load_credentials,
-                                    signed_headers, signed_query)
+                                    require_original_link, signed_headers, signed_query)
 from original_parser.codec import decode_url
 from original_parser.media import inspect_mp4
 
@@ -131,6 +131,24 @@ class GuestTests(unittest.TestCase):
             self.assertEqual(parser.detail(AWEME)["aweme_id"], AWEME)
         self.assertEqual(parser.user_agent, "test-agent")
 
+    def test_detail_falls_back_to_gateway_when_web_detail_unavailable(self):
+        with OriginalParser(auto_guest=False) as parser, \
+                patch.object(parser, "_detail_once",
+                             side_effect=ParseError("detail_unavailable", "filtered")), \
+                patch.object(parser, "_detail_gateway_once",
+                             return_value=detail()) as gateway:
+            self.assertEqual(parser.detail(AWEME)["aweme_id"], AWEME)
+        gateway.assert_called_once_with(AWEME)
+
+    def test_detail_falls_back_to_gateway_when_web_detail_forbidden(self):
+        with OriginalParser(auto_guest=False) as parser, \
+                patch.object(parser, "_detail_once",
+                             side_effect=ParseError("upstream_forbidden", "HTTP 403")), \
+                patch.object(parser, "_detail_gateway_once",
+                             return_value=detail()) as gateway:
+            self.assertEqual(parser.detail(AWEME)["aweme_id"], AWEME)
+        gateway.assert_called_once_with(AWEME)
+
     def test_rejected_cached_guest_refreshes_once(self):
         old = ({"UIFID_TEMP": "old"}, "old-agent")
         new = ({"UIFID_TEMP": "new"}, "new-agent")
@@ -147,7 +165,7 @@ class GuestTests(unittest.TestCase):
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 rows = list(pool.map(lambda _: guest.get_guest(), range(6)))
             self.assertTrue(all(cookies["UIFID_TEMP"] == "shared" for cookies, _ in rows))
-            earn.assert_called_once_with()
+            earn.assert_called_once_with(force=False)
 
     def test_credentials_json_preserves_user_agent(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -157,6 +175,14 @@ class GuestTests(unittest.TestCase):
 
 
 class ParserTests(unittest.TestCase):
+    def test_transcode_url_cannot_be_returned_as_original(self):
+        url = FIXTURE["decoded_url"].replace("tos-cn-v-0000c2287",
+                                             "tos-cn-ve-51")
+        result = verified_result({"urls": [url], "size": 1000})
+        with self.assertRaises(ParseError) as caught:
+            require_original_link(result)
+        self.assertEqual(caught.exception.code, "source_unavailable")
+
     def test_link_id_and_host_boundary(self):
         with OriginalParser(auto_guest=False) as parser:
             for value in (AWEME, f"https://www.douyin.com/video/{AWEME}",
@@ -210,8 +236,8 @@ class ParserTests(unittest.TestCase):
             with self.assertRaises(ParseError) as caught:
                 parser.source_streams(detail())
         self.assertEqual(caught.exception.code, "source_unavailable")
-        self.assertIn("未返回 original/source", str(caught.exception))
-        self.assertEqual(request.call_count, 3)
+        self.assertIn("未返回 quality=original", str(caught.exception))
+        self.assertEqual(request.call_count, 4)
 
     def test_wrong_video_identity_is_rejected(self):
         wrong = payload()
@@ -255,6 +281,28 @@ class ParserTests(unittest.TestCase):
 
 
 class ContainerProbeTests(unittest.TestCase):
+    def test_probe_reads_tail_headers_and_metadata_together(self):
+        short = mp4()
+        mdat_start = short.index(b"mdat") - 4
+        old_moov_start = short.index(b"moov") - 4
+        payload = box(b"mdat", bytes(32 * 1024))
+        content = short[:mdat_start] + payload + short[old_moov_start:]
+        moov_start = mdat_start + len(payload)
+        ranges = []
+
+        def get(url, *, headers):
+            lo, hi = map(int, headers["Range"][6:].split("-"))
+            ranges.append((lo, hi))
+            return Response(content[lo:hi + 1], status=206, url=url,
+                            headers={"Content-Range": f"bytes {lo}-{hi}/{len(content)}"})
+
+        with OriginalParser(auto_guest=False) as parser, patch.object(parser, "_get", side_effect=get):
+            probe = parser.probe({"urls": [FIXTURE["decoded_url"]], "size": len(content)})
+        self.assertTrue(probe["has_video"] and probe["has_audio"])
+        self.assertEqual(len(ranges), 2)
+        self.assertLess(ranges[0][1], moov_start)
+        self.assertEqual(ranges[1], (moov_start, len(content) - 1))
+
     def test_probe_backfills_geometry_for_unlabelled_original(self):
         content = mp4()
         candidate = {"urls": [FIXTURE["decoded_url"]], "size": len(content)}
